@@ -1,10 +1,13 @@
 ---
 name: harness
-version: 1.0.0
+version: 2.0.0
 description: |
   5-phase project generation workflow: Clarify requirements (UX/DB/feasibility),
   skip context gathering for empty codebases, create a phases.json plan file,
-  execute each phase via run_phases.py, then optionally evaluate with typecheck/lint/build.
+  execute each phase via run_phases.py (each task runs as an isolated Claude
+  sub-agent; results are persisted as artifact files in .build/artifacts/ and
+  injected as context into subsequent sub-agents), then optionally evaluate
+  with typecheck/lint/build.
   Use when asked to "build this", "scaffold this", "generate a project",
   "create from scratch", or "빌드해줘", "만들어줘", "생성해줘".
 triggers:
@@ -17,6 +20,7 @@ triggers:
   - 생성해줘
   - start a new project
 allowed-tools:
+  - Agent
   - Bash
   - Read
   - Write
@@ -26,9 +30,9 @@ allowed-tools:
   - AskUserQuestion
 ---
 
-# /build — Project Generation Workflow
+# /harness — Project Generation Workflow
 
-5-phase pipeline: **Clarify → Plan → Generate → Evaluate**
+5-phase pipeline: **Clarify → Context Gather → Plan → Generate (sub-agents + artifacts) → Evaluate**
 
 ---
 
@@ -75,6 +79,7 @@ Collect answers. If the user's initial message already answers some axes, skip t
 For an **empty codebase**, skip this phase entirely. There is nothing to read.
 
 If the working directory already contains files (check with `ls -A | head -20`), read:
+
 - `README.md` or `CLAUDE.md` for project intent
 - `pom.xml`, `build.gradle`, `package.json`, `pyproject.toml` for existing stack
 
@@ -102,7 +107,8 @@ Based on the clarification answers, create a structured plan file at `.build/pha
         {
           "id": "1-1",
           "title": "<Task title>",
-          "prompt": "<Exact Claude prompt to implement this task. Be specific: file names, class names, exact behavior.>"
+          "prompt": "<Exact sub-agent prompt. Be specific: file names, class names, exact behaviour.>",
+          "artifact_hint": "<Optional: what the sub-agent should highlight in its artifact output>"
         }
       ]
     }
@@ -114,15 +120,22 @@ Based on the clarification answers, create a structured plan file at `.build/pha
 }
 ```
 
+**Key fields:**
+
+| Field           | Purpose                                                                                                                                                                                     |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `prompt`        | The full instruction handed to the Claude sub-agent for this task. Be precise about file paths, class names, and expected behaviour.                                                        |
+| `artifact_hint` | Optional guidance on what to record in the artifact (e.g., "document the DB schema decided here"). The sub-agent is always instructed to emit an `<ARTIFACT>` block; this hint sharpens it. |
+
 **Phase breakdown guidelines:**
 
-| Phase | Content |
-|-------|---------|
-| 1 — Scaffold | Directory structure, config files, build tool setup |
-| 2 — Domain | Core entities, DB schema, migrations |
-| 3 — Application | Business logic, services, use cases |
-| 4 — API / UI | Controllers/endpoints or frontend components |
-| 5 — Tests | Unit + integration tests for critical paths |
+| Phase           | Content                                             |
+| --------------- | --------------------------------------------------- |
+| 1 — Scaffold    | Directory structure, config files, build tool setup |
+| 2 — Domain      | Core entities, DB schema, migrations                |
+| 3 — Application | Business logic, services, use cases                 |
+| 4 — API / UI    | Controllers/endpoints or frontend components        |
+| 5 — Tests       | Unit + integration tests for critical paths         |
 
 Adjust phase count to match actual scope. A small CLI tool may need 2 phases. A full-stack app may need 6.
 
@@ -135,6 +148,7 @@ mkdir -p .build
 Then write `.build/phases.json` with the full plan.
 
 After writing, print a summary:
+
 ```
 Plan created: .build/phases.json
   Phases: <N>
@@ -145,6 +159,7 @@ Plan created: .build/phases.json
 **STOP — show the plan to the user and ask for confirmation before generating.**
 
 Use AskUserQuestion:
+
 - A) Looks good — start generating
 - B) Edit the plan first — I'll modify .build/phases.json and tell you when ready
 - C) Abort
@@ -153,7 +168,7 @@ Wait for answer. If B, wait. If C, stop.
 
 ---
 
-## Phase 4: Generate — Execute via run_phases.py
+## Phase 4: Generate — Sub-agent execution with artifact passing
 
 Once the user confirms the plan, run it:
 
@@ -161,21 +176,66 @@ Once the user confirms the plan, run it:
 python3 .claude/skills/harness/run_phases.py .build/phases.json
 ```
 
-`run_phases.py` will execute each task sequentially using the Claude CLI and stream progress to stdout. Follow its output live.
+### How sub-agent artifact passing works
 
-If `run_phases.py` is not available or the user prefers inline execution, implement each task directly using your tools (Read, Write, Edit, Bash) in order, following the prompts in `phases.json` exactly.
+`run_phases.py` implements a **sub-agent pipeline**:
 
-**Inline execution protocol (fallback):**
+```
+Task 1-1 sub-agent
+  ├─ input : task prompt (no prior context yet)
+  └─ output: implements code + emits <ARTIFACT> block
+       ↓ saved to .build/artifacts/artifact_1_1.json
+
+Task 1-2 sub-agent
+  ├─ input : prior artifact context (from 1-1) + task prompt
+  └─ output: implements code + emits <ARTIFACT> block
+       ↓ saved to .build/artifacts/artifact_1_2.json
+
+Task 2-1 sub-agent
+  ├─ input : prior artifact context (from 1-1, 1-2) + task prompt
+  └─ output: implements code + emits <ARTIFACT> block
+       ...
+```
+
+Each `<ARTIFACT>` block carries:
+
+```json
+{
+  "summary": "What was accomplished",
+  "files_created": ["src/main/java/..."],
+  "files_modified": ["build.gradle"],
+  "decisions": ["Used Spring Boot 3.2", "PostgreSQL driver: org.postgresql"],
+  "next_context": "DB connection string is in application.yml under spring.datasource"
+}
+```
+
+The script reads all previously saved artifacts before launching the next sub-agent and injects them as a structured context header. This means each sub-agent knows exactly what exists on disk and why — without the orchestrator needing to hold that state itself.
+
+### Useful flags
+
+| Flag                  | Effect                                               |
+| --------------------- | ---------------------------------------------------- |
+| `--dry-run`           | Print augmented prompts without executing sub-agents |
+| `--phase N`           | Run only phase N                                     |
+| `--task ID`           | Run only a specific task (e.g. `--task 2-3`)         |
+| `--from-task ID`      | Resume after a failure: start from task ID           |
+| `--artifacts-dir DIR` | Override artifact directory                          |
+| `--no-artifacts`      | Disable artifact system (plain sequential execution) |
+
+### Inline fallback (if run_phases.py is unavailable)
 
 For each phase:
+
 1. Print: `[Phase N: <name>]`
 2. For each task in the phase:
-   - Print: `  [Task <id>: <title>]`
-   - Implement exactly what the task prompt specifies
-   - Mark done: `  ✓ <title>`
+   - Spawn a sub-agent via the **Agent** tool with the task's prompt augmented by prior artifacts
+   - Wait for the agent to complete and collect its output
+   - Extract the `<ARTIFACT>` block from the output and save to `.build/artifacts/artifact_<id>.json`
+   - Print: `  ✓ <title>`
 3. Print: `[Phase N complete]`
 
 Do not skip tasks. Do not reorder tasks. If a task fails, stop and report:
+
 ```
 BLOCKED at Task <id>: <title>
 Reason: <what failed>
@@ -194,6 +254,7 @@ If evaluate is enabled in `phases.json`, run each command:
 ```
 
 For each command:
+
 - If it exits 0: print `PASS: <command>`
 - If it exits non-zero: print `FAIL: <command>` and the last 20 lines of output
 
@@ -223,6 +284,7 @@ Project:    <name>
 Stack:      <tech stack>
 Phases:     <N> completed
 Tasks:      <total> completed
+Artifacts:  .build/artifacts/ (<N> files)
 Plan file:  .build/phases.json
 Evaluate:   PASS / FAIL / SKIPPED
 ═══════════════════════════════════════════
